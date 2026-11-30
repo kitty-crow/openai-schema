@@ -57,7 +57,7 @@ When `compaction: true` is present and the caller has not already supplied `body
 }
 ```
 
-OpenAI then manages server-side compaction for the Responses call. Omitting `compaction`, or setting it to `false`, adds nothing and preserves the legacy request shape. A caller that needs lower-level control may still provide its own `body.context_management`, including a `compact_threshold`; the wrapper leaves that value untouched.
+The default is `compaction: false`. Explicit `body.context_management` takes precedence, including a custom `compact_threshold`.
 
 For managed conversations, opt-in compaction also provides a last-resort rollover path. If the Responses API still returns a recognised context-window HTTP 400, the wrapper retrieves the existing conversation items, sends the relevant state to `/responses/compact`, creates a fresh managed conversation, seeds the retry with the returned opaque compaction item plus the current input, and changes `id` only after that retry succeeds. Unrelated HTTP 400 errors do not trigger rollover. If compaction or rollover itself fails, the original context-window error is preserved.
 
@@ -113,6 +113,10 @@ The wrapper never needs to know the application's interface in advance. A `Shape
 - `onUsage` observes usage from each successful Responses or compaction result without changing the returned structured output.
 
 The package has no OpenAI SDK dependency. It uses `fetch`, so it works in modern Node.js, Bun, workers and other Web API runtimes.
+
+## Documentation
+
+[Module reference and development setup](docs/index.md).
 
 ## Development
 

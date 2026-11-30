@@ -84,34 +84,64 @@ function rec(value: unknown): value is Dict {
   return typeof value === "object" && value !== null;
 }
 
-function text(value: unknown): string | null {
-  if (!rec(value)) return null;
-  if (typeof value["output_text"] === "string") return value["output_text"];
-  if (!Array.isArray(value["output"])) return null;
+type JsonValue = string | number | boolean | null | JsonValue[] | JsonObject;
+interface JsonObject { [key: string]: JsonValue }
 
-  for (const item of value["output"]) {
-    if (!rec(item) || !Array.isArray(item["content"])) continue;
-    for (const part of item["content"]) {
-      if (rec(part) && typeof part["text"] === "string") return part["text"];
+function jsonArray(value: JsonValue): value is JsonValue[] {
+  return Array.isArray(value);
+}
+
+function jsonObject(value: JsonValue): value is JsonObject {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Validate the native decoder's output at the JSON boundary. */
+function decoded(value: unknown): JsonValue {
+  if (value === null || typeof value === "string" || typeof value === "boolean" || typeof value === "number") return value;
+  if (Array.isArray(value)) return value.map(decoded);
+  if (!rec(value)) throw new TypeError("Expected JSON value");
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, decoded(item)]));
+}
+
+async function responseJson(response: Response): Promise<JsonValue> {
+  return decoded(await response.json());
+}
+
+function text(value: JsonValue): string | null {
+  if (!jsonObject(value)) return null;
+  const direct = value["output_text"] ?? null;
+  if (typeof direct === "string") return direct;
+  const output = value["output"] ?? null;
+  if (!jsonArray(output)) return null;
+
+  for (const item of output) {
+    if (!jsonObject(item)) continue;
+    const content = item["content"] ?? null;
+    if (!jsonArray(content)) continue;
+    for (const part of content) {
+      if (!jsonObject(part)) continue;
+      const result = part["text"] ?? null;
+      if (typeof result === "string") return result;
     }
   }
   return null;
 }
 
-function usage(value: unknown): Usage | undefined {
-  if (!rec(value) || !rec(value["usage"])) return undefined;
-  const raw = value["usage"];
-  const input = raw["input_tokens"];
-  const output = raw["output_tokens"];
-  const total = raw["total_tokens"];
+function usage(value: JsonValue): Usage | null {
+  if (!jsonObject(value)) return null;
+  const raw = value["usage"] ?? null;
+  if (!jsonObject(raw)) return null;
+  const input = raw["input_tokens"] ?? null;
+  const output = raw["output_tokens"] ?? null;
+  const total = raw["total_tokens"] ?? null;
   if (typeof input !== "number" || typeof output !== "number" || typeof total !== "number") {
-    return undefined;
+    return null;
   }
 
-  const inputDetails = rec(raw["input_tokens_details"]) ? raw["input_tokens_details"] : {};
-  const outputDetails = rec(raw["output_tokens_details"]) ? raw["output_tokens_details"] : {};
-  const cached = inputDetails["cached_tokens"];
-  const reasoning = outputDetails["reasoning_tokens"];
+  const inputDetails = raw["input_tokens_details"] ?? null;
+  const outputDetails = raw["output_tokens_details"] ?? null;
+  const cached = jsonObject(inputDetails) ? inputDetails["cached_tokens"] ?? null : null;
+  const reasoning = jsonObject(outputDetails) ? outputDetails["reasoning_tokens"] ?? null : null;
 
   return {
     inputTokens: input,
@@ -171,11 +201,10 @@ function contextExceeded(status: number, body: string): boolean {
     || lower.includes("input size will exceed");
 }
 
-function sinceCompaction(items: unknown[]): unknown[] {
+function sinceCompaction(items: JsonValue[]): JsonValue[] {
   let last = -1;
-  for (let index = 0; index < items.length; index += 1) {
-    const item = items[index];
-    if (rec(item) && item["type"] === "compaction") last = index;
+  for (const [index, item] of items.entries()) {
+    if (jsonObject(item) && (item["type"] ?? null) === "compaction") last = index;
   }
   return last < 0 ? items : items.slice(last);
 }
@@ -187,8 +216,8 @@ export class OpenAISchema<T extends object> {
   private readonly headers: Readonly<Record<string, string>>;
   private readonly managedConversation: boolean;
   private current: Shape<object>;
-  private conversationId: string | undefined;
-  private responseUsage: Usage | undefined;
+  private conversationId: string | null;
+  private responseUsage: Usage | null = null;
   private tools: Record<string, Tool> = {};
   private tail: Promise<void> = Promise.resolve();
   private busyCount = 0;
@@ -205,7 +234,7 @@ export class OpenAISchema<T extends object> {
     this.base = (init.base ?? "https://api.openai.com/v1").replace(/\/+$/u, "");
     this.headers = init.headers ?? {};
     this.managedConversation = init.conversation ?? true;
-    this.conversationId = conversationId;
+    this.conversationId = conversationId ?? null;
     this.current = asShape(schema, init.name) as Shape<object>;
   }
 
@@ -214,11 +243,11 @@ export class OpenAISchema<T extends object> {
   }
 
   public get id(): string | undefined {
-    return this.conversationId;
+    return this.conversationId ?? undefined;
   }
 
   public get lastUsage(): Usage | undefined {
-    return this.responseUsage;
+    return this.responseUsage ?? undefined;
   }
 
   public get isBusy(): boolean {
@@ -279,9 +308,9 @@ export class OpenAISchema<T extends object> {
       }
     };
 
-    const start = this.tail.catch(() => undefined);
+    const start = this.tail.catch(() => {});
     const out = start.then(run);
-    this.tail = out.then(() => undefined, () => undefined);
+    this.tail = out.then(() => {}, () => {});
     return out;
   }
 
@@ -301,11 +330,12 @@ export class OpenAISchema<T extends object> {
     });
 
     if (!response.ok) throw new OpenAIError(response.status, await response.text());
-    const value: unknown = await response.json();
-    if (!rec(value) || typeof value["id"] !== "string" || !value["id"]) {
+    const value = await responseJson(response);
+    const id = jsonObject(value) ? value["id"] ?? null : null;
+    if (typeof id !== "string" || !id) {
       throw new OutputError("OpenAI did not return a conversation id", "", 1);
     }
-    return value["id"];
+    return id;
   }
 
   private async initConversation(): Promise<void> {
@@ -313,31 +343,31 @@ export class OpenAISchema<T extends object> {
     this.conversationId = await this.createConversation();
   }
 
-  private async conversationItems(id: string, signal?: AbortSignal): Promise<unknown[]> {
-    const items: unknown[] = [];
-    let after: string | undefined;
+  private async conversationItems(id: string, signal: AbortSignal | null): Promise<JsonValue[]> {
+    const items: JsonValue[] = [];
+    let after: string | null = null;
 
     while (true) {
       const query = new URLSearchParams({ limit: "100", order: "asc" });
-      if (after !== undefined) query.set("after", after);
+      if (after !== null) query.set("after", after);
       const response = await this.fetcher(
         `${this.base}/conversations/${encodeURIComponent(id)}/items?${query.toString()}`,
         {
           method: "GET",
           headers: this.headersFor(),
-          ...(signal === undefined ? {} : { signal }),
+          ...(signal === null ? {} : { signal }),
         },
       );
       if (!response.ok) throw new OpenAIError(response.status, await response.text());
 
-      const value: unknown = await response.json();
-      if (!rec(value) || !Array.isArray(value["data"])) {
-        throw new OutputError("OpenAI did not return conversation items", "", 1);
-      }
-      items.push(...value["data"]);
-      if (value["has_more"] !== true) return items;
+      const value = await responseJson(response);
+      if (!jsonObject(value)) throw new OutputError("OpenAI did not return conversation items", "", 1);
+      const data = value["data"] ?? null;
+      if (!jsonArray(data)) throw new OutputError("OpenAI did not return conversation items", "", 1);
+      items.push(...data);
+      if ((value["has_more"] ?? null) !== true) return items;
 
-      const next = value["last_id"];
+      const next = value["last_id"] ?? null;
       if (typeof next !== "string" || !next || next === after) {
         throw new OutputError("OpenAI returned an invalid conversation-items cursor", "", 1);
       }
@@ -347,11 +377,11 @@ export class OpenAISchema<T extends object> {
 
   private async rollover(input: unknown, opts: Send): Promise<{ id: string; input: unknown[] }> {
     const oldId = this.conversationId;
-    if (!this.managedConversation || oldId === undefined) {
+    if (!this.managedConversation || oldId === null) {
       throw new OutputError("Managed conversation rollover is unavailable", "", 1);
     }
 
-    const items = sinceCompaction(await this.conversationItems(oldId, opts.signal));
+    const items = sinceCompaction(await this.conversationItems(oldId, opts.signal ?? null));
     const compactBody: Dict = {
       model: opts.body.model,
       input: items,
@@ -368,19 +398,20 @@ export class OpenAISchema<T extends object> {
     });
     if (!response.ok) throw new OpenAIError(response.status, await response.text());
 
-    const value: unknown = await response.json();
+    const value = await responseJson(response);
     this.responseUsage = usage(value);
-    if (this.responseUsage !== undefined && opts.onUsage) {
+    if (this.responseUsage !== null && opts.onUsage) {
       await opts.onUsage(this.responseUsage);
     }
-    if (!rec(value) || !Array.isArray(value["output"])) {
+    const output = jsonObject(value) ? value["output"] ?? null : null;
+    if (!jsonArray(output)) {
       throw new OutputError("OpenAI did not return compacted conversation state", "", 1);
     }
 
-    const compact = [...value["output"]].reverse().find(
-      item => rec(item) && item["type"] === "compaction",
-    );
-    if (compact === undefined) {
+    const compact = [...output].reverse().find(
+      item => jsonObject(item) && (item["type"] ?? null) === "compaction",
+    ) ?? null;
+    if (compact === null) {
       throw new OutputError("OpenAI compaction returned no compaction item", "", 1);
     }
 
@@ -426,9 +457,9 @@ export class OpenAISchema<T extends object> {
       }
 
       let requestBody = body;
-      let rolledId: string | undefined;
+      let rolledId: string | null = null;
       let rolled = false;
-      let value: unknown;
+      let value: JsonValue = null;
 
       while (true) {
         const response = await this.fetcher(`${this.base}/responses`, {
@@ -438,39 +469,38 @@ export class OpenAISchema<T extends object> {
           ...(opts.signal === undefined ? {} : { signal: opts.signal }),
         });
 
-        if (!response.ok) {
-          const errorBody = await response.text();
-          if (
-            !rolled
-            && opts.compaction === true
-            && this.managedConversation
-            && this.conversationId !== undefined
-            && contextExceeded(response.status, errorBody)
-          ) {
-            try {
-              const recovery = await this.rollover(currentInput, opts);
-              requestBody = {
-                ...body,
-                input: recovery.input,
-                conversation: { id: recovery.id },
-              };
-              rolledId = recovery.id;
-              rolled = true;
-              continue;
-            } catch {
-              throw new OpenAIError(response.status, errorBody);
-            }
-          }
-          throw new OpenAIError(response.status, errorBody);
+        if (response.ok) {
+          value = await responseJson(response);
+          this.conversationId = rolledId ?? this.conversationId;
+          break;
         }
 
-        value = await response.json();
-        if (rolledId !== undefined) this.conversationId = rolledId;
-        break;
+        const errorBody = await response.text();
+        if (
+          rolled
+          || opts.compaction !== true
+          || !this.managedConversation
+          || this.conversationId === null
+          || !contextExceeded(response.status, errorBody)
+        ) {
+          throw new OpenAIError(response.status, errorBody);
+        }
+        try {
+          const recovery = await this.rollover(currentInput, opts);
+          requestBody = {
+            ...body,
+            input: recovery.input,
+            conversation: { id: recovery.id },
+          };
+          rolledId = recovery.id;
+          rolled = true;
+        } catch {
+          throw new OpenAIError(response.status, errorBody);
+        }
       }
 
       this.responseUsage = usage(value);
-      if (this.responseUsage !== undefined && opts.onUsage) {
+      if (this.responseUsage !== null && opts.onUsage) {
         await opts.onUsage(this.responseUsage);
       }
       raw = text(value) ?? "";
@@ -483,16 +513,20 @@ export class OpenAISchema<T extends object> {
         last = errorText(error);
         if (attempt >= attempts) break;
 
-        if (opts.onRetry) {
-          const next = await opts.onRetry({
-            attempt,
-            maxAttempts: attempts,
-            rawText: raw,
-            error: last,
-            input: currentInput,
-          });
-          if (next !== undefined) currentInput = next;
+        const retry = opts.onRetry ?? null;
+        if (retry === null) {
+          await pause(delay + (attempt - 1) * 250);
+          continue;
         }
+        const next = await retry({
+          attempt,
+          maxAttempts: attempts,
+          rawText: raw,
+          error: last,
+          input: currentInput,
+        });
+        // Preserve a deliberate null or falsy replacement.
+        if (next !== undefined) currentInput = next;
         await pause(delay + (attempt - 1) * 250);
       }
     }

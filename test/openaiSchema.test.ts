@@ -21,6 +21,19 @@ function response(value: unknown, status = 200): Response {
   });
 }
 
+function required<T>(value: T | null): T {
+  if (value === null) throw new Error("Missing expected request or response");
+  return value;
+}
+
+function requestBody(init: RequestInit | null): Dict {
+  const body = required(init).body ?? null;
+  if (typeof body !== "string") throw new Error("Expected JSON request body");
+  const result: unknown = JSON.parse(body);
+  if (typeof result !== "object" || result === null || Array.isArray(result)) throw new Error("Expected JSON request object");
+  return Object.fromEntries(Object.entries(result));
+}
+
 const out = shape<Out>("out", object({ text: string() }));
 const next = shape<Next>("next", object({ items: array(string(), 2, 2) }));
 
@@ -28,7 +41,7 @@ test("creates and reuses a managed conversation", async () => {
   const calls: Array<{ url: string; body: Dict }> = [];
   const fetcher: Fetch = async (input, init) => {
     const url = String(input);
-    const body = JSON.parse(String(init?.body ?? "{}")) as Dict;
+    const body = requestBody(init ?? null);
     calls.push({ url, body });
     if (url.endsWith("/conversations")) return response({ id: "conv_1" });
     return response({ output_text: JSON.stringify({ text: "hello" }) });
@@ -42,14 +55,14 @@ test("creates and reuses a managed conversation", async () => {
   assert.deepEqual(value, { text: "hello" });
   assert.equal(client.id, "conv_1");
   assert.equal(calls.length, 2);
-  assert.deepEqual(calls[1]?.body.conversation, { id: "conv_1" });
-  assert.equal((calls[1]?.body.text as Dict).format instanceof Object, true);
+  assert.deepEqual(required(calls[1] ?? null).body.conversation, { id: "conv_1" });
+  assert.equal((required(calls[1] ?? null).body.text as Dict).format instanceof Object, true);
 });
 
 test("can remain stateless and leaves model settings to the caller", async () => {
   const calls: Dict[] = [];
   const fetcher: Fetch = async (_input, init) => {
-    calls.push(JSON.parse(String(init?.body)) as Dict);
+    calls.push(requestBody(init ?? null));
     return response({ output: [{ content: [{ text: JSON.stringify({ text: "ok" }) }] }] });
   };
 
@@ -68,14 +81,14 @@ test("can remain stateless and leaves model settings to the caller", async () =>
 
   assert.equal(value.text, "ok");
   assert.equal(calls.length, 1);
-  assert.equal(calls[0]?.model, "model-b");
-  assert.equal(calls[0]?.conversation, undefined);
+  assert.equal(required(calls[0] ?? null).model, "model-b");
+  assert.equal("conversation" in required(calls[0] ?? null), false);
 });
 
 test("compaction is request-level opt-in and false preserves legacy requests", async () => {
   const calls: Dict[] = [];
   const fetcher: Fetch = async (_input, init) => {
-    calls.push(JSON.parse(String(init?.body)) as Dict);
+    calls.push(requestBody(init ?? null));
     return response({ output_text: JSON.stringify({ text: "ok" }) });
   };
 
@@ -95,10 +108,10 @@ test("compaction is request-level opt-in and false preserves legacy requests", a
     compaction: true,
   });
 
-  assert.equal(calls[0]?.context_management, undefined);
-  assert.equal(calls[1]?.context_management, undefined);
-  assert.deepEqual(calls[2]?.context_management, [{ type: "compaction" }]);
-  assert.deepEqual(calls[3]?.context_management, [{ type: "compaction", compact_threshold: 1234 }]);
+  assert.equal("context_management" in required(calls[0] ?? null), false);
+  assert.equal("context_management" in required(calls[1] ?? null), false);
+  assert.deepEqual(required(calls[2] ?? null).context_management, [{ type: "compaction" }]);
+  assert.deepEqual(required(calls[3] ?? null).context_management, [{ type: "compaction", compact_threshold: 1234 }]);
 });
 
 test("exposes usage from every Responses API result", async () => {
@@ -155,17 +168,18 @@ test("exposes usage from every Responses API result", async () => {
       reasoningTokens: 0,
     },
   ]);
-  assert.deepEqual(client.lastUsage, seen[1]);
+  assert.deepEqual(client.lastUsage, required(seen[1] ?? null));
 });
 
 test("rolls over a managed conversation after a genuine context-window failure", async () => {
-  const calls: Array<{ url: string; method: string; body?: Dict }> = [];
+  const calls: Array<{ url: string; method: string; body: Dict | null }> = [];
   let responseCalls = 0;
   const fetcher: Fetch = async (input, init) => {
     const url = String(input);
-    const method = String(init?.method ?? "GET");
-    const body = init?.body === undefined ? undefined : JSON.parse(String(init.body)) as Dict;
-    calls.push({ url, method, ...(body === undefined ? {} : { body }) });
+    const options = init ?? null;
+    const method = options === null ? "GET" : options.method ?? "GET";
+    const body = options === null ? null : options.body ?? null;
+    calls.push({ url, method, body: body === null ? null : requestBody(options) });
 
     if (url.includes("/conversations/conv_old/items?")) {
       return response({
@@ -191,23 +205,21 @@ test("rolls over a managed conversation after a genuine context-window failure",
       });
     }
     if (url.endsWith("/conversations")) return response({ id: "conv_new" });
-    if (url.endsWith("/responses")) {
-      responseCalls += 1;
-      if (responseCalls === 1) {
-        return response({
-          error: {
-            code: "context_length_exceeded",
-            message: "Maximum context length exceeded",
-          },
-        }, 400);
-      }
+    if (!url.endsWith("/responses")) return response({ error: { message: "unexpected" } }, 500);
+    responseCalls += 1;
+    if (responseCalls === 1) {
       return response({
-        id: "resp_new",
-        output_text: JSON.stringify({ text: "recovered" }),
-        usage: { input_tokens: 90, output_tokens: 5, total_tokens: 95 },
-      });
+        error: {
+          code: "context_length_exceeded",
+          message: "Maximum context length exceeded",
+        },
+      }, 400);
     }
-    return response({ error: { message: "unexpected" } }, 500);
+    return response({
+      id: "resp_new",
+      output_text: JSON.stringify({ text: "recovered" }),
+      usage: { input_tokens: 90, output_tokens: 5, total_tokens: 95 },
+    });
   };
 
   const seen: Usage[] = [];
@@ -225,13 +237,13 @@ test("rolls over a managed conversation after a genuine context-window failure",
     { inputTokens: 90, outputTokens: 5, totalTokens: 95, cachedTokens: 0, reasoningTokens: 0 },
   ]);
 
-  const compact = calls.find(call => call.url.endsWith("/responses/compact"));
-  assert.equal(compact?.body?.model, "model-a");
-  assert.equal(compact?.body?.instructions, "Keep continuity.");
+  const compact = required(calls.find(call => call.url.endsWith("/responses/compact")) ?? null);
+  assert.equal(required(compact.body).model, "model-a");
+  assert.equal(required(compact.body).instructions, "Keep continuity.");
 
-  const retried = calls.filter(call => call.url.endsWith("/responses"))[1];
-  assert.deepEqual(retried?.body?.conversation, { id: "conv_new" });
-  assert.deepEqual(retried?.body?.input, [
+  const retried = required(calls.filter(call => call.url.endsWith("/responses"))[1] ?? null);
+  assert.deepEqual(required(retried.body).conversation, { id: "conv_new" });
+  assert.deepEqual(required(retried.body).input, [
     { type: "compaction", id: "cmp_item", encrypted_content: "opaque" },
     { role: "user", content: "new turn" },
   ]);
@@ -245,23 +257,24 @@ test("does not rollover on unrelated HTTP 400 errors", async () => {
   };
 
   const client = new OpenAISchema("secret", out, "conv_old", { fetch: fetcher });
-  let caught: unknown;
+  let caught: Error | null = null;
   try {
     await client.send("prompt", { body: { model: "model-a" }, compaction: true });
-  } catch (error: unknown) {
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
     caught = error;
   }
 
   assert.equal(caught instanceof Error, true);
   assert.equal(urls.length, 1);
-  assert.equal(urls[0]?.endsWith("/responses"), true);
+  assert.equal(required(urls[0] ?? null).endsWith("/responses"), true);
   assert.equal(client.id, "conv_old");
 });
 
 test("normalises generic input for the Responses API", async () => {
   const inputs: unknown[] = [];
   const fetcher: Fetch = async (_input, init) => {
-    const body = JSON.parse(String(init?.body)) as Dict;
+    const body = requestBody(init ?? null);
     inputs.push(body.input);
     return response({ output_text: JSON.stringify({ text: "ok" }) });
   };
@@ -294,13 +307,14 @@ test("rejects input that cannot be represented by the Responses API", async () =
     conversation: false,
   });
 
-  const circular: { self?: unknown } = {};
+  const circular: { self: object | null } = { self: null };
   circular.self = circular;
 
-  let caught: unknown;
+  let caught: Error | null = null;
   try {
     await client.send(circular, { body: { model: "model-b" } });
-  } catch (error: unknown) {
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
     caught = error;
   }
 
@@ -323,7 +337,7 @@ test("mutates T with updateSchema", async () => {
 test("run changes schema and request atomically", async () => {
   const names: string[] = [];
   const fetcher: Fetch = async (_input, init) => {
-    const body = JSON.parse(String(init?.body)) as Dict;
+    const body = requestBody(init ?? null);
     const format = (body.text as Dict).format as Dict;
     const name = String(format.name);
     names.push(name);
@@ -353,7 +367,7 @@ test("retries parsing and normalises generic input replacement", async () => {
   let count = 0;
   const inputs: unknown[] = [];
   const fetcher: Fetch = async (_input, init) => {
-    const body = JSON.parse(String(init?.body)) as Dict;
+    const body = requestBody(init ?? null);
     inputs.push(body.input);
     count += 1;
     return count === 1
@@ -374,4 +388,17 @@ test("retries parsing and normalises generic input replacement", async () => {
     JSON.stringify({ attempt: "first" }),
     JSON.stringify({ attempt: "second" }),
   ]);
+});
+
+test("preserves a null retry replacement and missing usage contract", async () => {
+  const bodies: Dict[] = [];
+  const fetcher: Fetch = async (_input, init) => {
+    bodies.push(requestBody(init ?? null));
+    return response({ output_text: bodies.length === 1 ? "invalid" : JSON.stringify({ text: "ok" }) });
+  };
+  const client = new OpenAISchema("secret", out, undefined, { fetch: fetcher, conversation: false });
+  const result = await client.send("first", { body: { model: "model-a" }, retries: 1, retryDelayMs: 0, onRetry: () => null });
+  assert.equal(result.text, "ok");
+  assert.equal(required(bodies[1] ?? null).input, "null");
+  assert.equal(client.lastUsage, undefined);
 });
