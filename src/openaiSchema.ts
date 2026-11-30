@@ -252,6 +252,21 @@ function sinceCompaction(items: JsonValue[]): JsonValue[] {
   return last < 0 ? items : items.slice(last);
 }
 
+function compactionItem(value: JsonValue): JsonValue {
+  const output = jsonObject(value) ? value["output"] ?? null : null;
+  if (!jsonArray(output)) {
+    throw new OutputError("OpenAI did not return compacted conversation state", "", 1);
+  }
+
+  const compact = [...output].reverse().find(
+    item => jsonObject(item) && (item["type"] ?? null) === "compaction",
+  ) ?? null;
+  if (compact === null) {
+    throw new OutputError("OpenAI compaction returned no compaction item", "", 1);
+  }
+  return compact;
+}
+
 export class OpenAISchema<T extends object> {
   private readonly apiKey: string;
   private readonly fetcher: Fetch;
@@ -442,7 +457,7 @@ export class OpenAISchema<T extends object> {
     const items = sinceCompaction(await this.conversationItems(oldId, signal));
     const value = await this.requestCompaction(items, opts, signal);
     await this.recordUsage(value, opts.onUsage ?? null);
-    const compact = this.compactionItem(value);
+    const compact = compactionItem(value);
 
     return {
       id: await this.createConversation(),
@@ -469,21 +484,6 @@ export class OpenAISchema<T extends object> {
     });
     if (!response.ok) throw new OpenAIError(response.status, await response.text());
     return responseJson(response);
-  }
-
-  private compactionItem(value: JsonValue): JsonValue {
-    const output = jsonObject(value) ? value["output"] ?? null : null;
-    if (!jsonArray(output)) {
-      throw new OutputError("OpenAI did not return compacted conversation state", "", 1);
-    }
-
-    const compact = [...output].reverse().find(
-      item => jsonObject(item) && (item["type"] ?? null) === "compaction",
-    ) ?? null;
-    if (compact === null) {
-      throw new OutputError("OpenAI compaction returned no compaction item", "", 1);
-    }
-    return compact;
   }
 
   private async recordUsage(value: JsonValue, notify: ((usage: Usage) => void) | null): Promise<void> {
