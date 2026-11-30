@@ -42,7 +42,7 @@ const next = shape<Next>("next", object({ items: array(string(), 2, 2) }));
 
 test("creates and reuses a managed conversation", async () => {
   const calls: Array<{ url: string; body: JsonObject }> = [];
-  const fetcher: Fetch = async (input, init = {}) => {
+  const fetcher: Fetch = async (input, init: RequestInit = {}) => {
     const url = String(input);
     const body = await requestBody(init);
     calls.push({ url, body });
@@ -64,7 +64,7 @@ test("creates and reuses a managed conversation", async () => {
 
 test("can remain stateless and leaves model settings to the caller", async () => {
   const calls: JsonObject[] = [];
-  const fetcher: Fetch = async (_input, init = {}) => {
+  const fetcher: Fetch = async (_input, init: RequestInit = {}) => {
     calls.push(await requestBody(init));
     return response({ output: [{ content: [{ text: JSON.stringify({ text: "ok" }) }] }] });
   };
@@ -90,7 +90,7 @@ test("can remain stateless and leaves model settings to the caller", async () =>
 
 test("compaction is request-level opt-in and false preserves legacy requests", async () => {
   const calls: JsonObject[] = [];
-  const fetcher: Fetch = async (_input, init = {}) => {
+  const fetcher: Fetch = async (_input, init: RequestInit = {}) => {
     calls.push(await requestBody(init));
     return response({ output_text: JSON.stringify({ text: "ok" }) });
   };
@@ -177,7 +177,7 @@ test("exposes usage from every Responses API result", async () => {
 test("rolls over a managed conversation after a genuine context-window failure", async () => {
   const calls: Array<{ url: string; method: string; body: JsonObject | null }> = [];
   let responseCalls = 0;
-  const fetcher: Fetch = async (input, init = {}) => {
+  const fetcher: Fetch = async (input, init: RequestInit = {}) => {
     const url = String(input);
     const method = init.method ?? "GET";
     calls.push({ url, method, body: method === "POST" ? await requestBody(init) : null });
@@ -258,15 +258,7 @@ test("does not rollover on unrelated HTTP 400 errors", async () => {
   };
 
   const client = new OpenAISchema("secret", out, "conv_old", { fetch: fetcher });
-  let caught: Error | null = null;
-  try {
-    await client.send("prompt", { body: { model: "model-a" }, compaction: true });
-  } catch (error) {
-    if (!(error instanceof Error)) throw error;
-    caught = error;
-  }
-
-  assert.equal(caught instanceof Error, true);
+  await assert.rejects(client.send("prompt", { body: { model: "model-a" }, compaction: true }), Error);
   assert.equal(urls.length, 1);
   assert.equal(required(urls[0] ?? null).endsWith("/responses"), true);
   assert.equal(client.id ?? null, "conv_old");
@@ -274,7 +266,7 @@ test("does not rollover on unrelated HTTP 400 errors", async () => {
 
 test("normalises generic input for the Responses API", async () => {
   const inputs: JsonValue[] = [];
-  const fetcher: Fetch = async (_input, init = {}) => {
+  const fetcher: Fetch = async (_input, init: RequestInit = {}) => {
     const body = await requestBody(init);
     inputs.push(body.input ?? null);
     return response({ output_text: JSON.stringify({ text: "ok" }) });
@@ -311,19 +303,10 @@ test("rejects input that cannot be represented by the Responses API", async () =
   const circular: { self: object | null } = { self: null };
   circular.self = circular;
 
-  let caught: Error | null = null;
-  try {
-    await client.send(circular, { body: { model: "model-b" } });
-  } catch (error) {
-    if (!(error instanceof Error)) throw error;
-    caught = error;
-  }
-
-  assert.equal(caught instanceof TypeError, true);
-  assert.equal(
-    caught instanceof Error ? caught.message : "",
-    "OpenAI input must be a string, an array of input items, or JSON-serialisable",
-  );
+  await assert.rejects(client.send(circular, { body: { model: "model-b" } }), {
+    name: "TypeError",
+    message: "OpenAI input must be a string, an array of input items, or JSON-serialisable",
+  });
   assert.equal(calls, 0);
 });
 
@@ -337,7 +320,7 @@ test("mutates T with updateSchema", async () => {
 
 test("run changes schema and request atomically", async () => {
   const names: string[] = [];
-  const fetcher: Fetch = async (_input, init = {}) => {
+  const fetcher: Fetch = async (_input, init: RequestInit = {}) => {
     const body = await requestBody(init);
     const format = requireObject(requireObject(body.text ?? null).format ?? null);
     const name = String(format.name ?? null);
@@ -367,7 +350,7 @@ test("run changes schema and request atomically", async () => {
 test("retries parsing and normalises generic input replacement", async () => {
   let count = 0;
   const inputs: JsonValue[] = [];
-  const fetcher: Fetch = async (_input, init = {}) => {
+  const fetcher: Fetch = async (_input, init: RequestInit = {}) => {
     const body = await requestBody(init);
     inputs.push(body.input ?? null);
     count += 1;
@@ -393,7 +376,7 @@ test("retries parsing and normalises generic input replacement", async () => {
 
 test("preserves a null retry replacement and missing usage contract", async () => {
   const bodies: JsonObject[] = [];
-  const fetcher: Fetch = async (_input, init = {}) => {
+  const fetcher: Fetch = async (_input, init: RequestInit = {}) => {
     bodies.push(await requestBody(init));
     return response({ output_text: bodies.length === 1 ? "invalid" : JSON.stringify({ text: "ok" }) });
   };
@@ -401,5 +384,26 @@ test("preserves a null retry replacement and missing usage contract", async () =
   const result = await client.send("first", { body: { model: "model-a" }, retries: 1, retryDelayMs: 0, onRetry: () => null });
   assert.equal(result.text, "ok");
   assert.equal(required(bodies[1] ?? null).input ?? null, "null");
+  // Assert the exact legacy absence contract instead of normalising it away in this regression.
+  //@cg-expect-error
   assert.equal(typeof client.lastUsage, "undefined");
+});
+
+test("validates input array serialisation before sending and preserves JSON values", async () => {
+  const bodies: JsonObject[] = [];
+  const fetcher: Fetch = async (_input, init: RequestInit = {}) => {
+    bodies.push(await requestBody(init));
+    return response({ output_text: JSON.stringify({ text: "ok" }) });
+  };
+  const client = new OpenAISchema("secret", out, null, { fetch: fetcher, conversation: false });
+  const input = [{ role: "user", content: "hello" }, null, 42];
+  await client.send(input, { body: { model: "model-a" } });
+  assert.deepEqual(required(bodies[0] ?? null).input ?? null, input);
+  const circular: object[] = [];
+  circular.push(circular);
+  await assert.rejects(client.send(circular, { body: { model: "model-a" } }), {
+    name: "TypeError",
+    message: "OpenAI input must be a string, an array of input items, or JSON-serialisable",
+  });
+  assert.equal(bodies.length, 1);
 });

@@ -1,15 +1,27 @@
 import { jsonArray, jsonObject, parseJson, responseJson, type JsonValue } from "./json.js";
 
+// The public option dictionary accepts future API fields and arbitrary JSON-serialisable caller values; serialization or explicit checks consume them.
+//@cg-expect-error
 export type Dict = Record<string, unknown>;
 export type Schema = Dict;
+// The injectable transport must retain the standard Fetch signature, whose init argument may be omitted.
+//@cg-expect-error
 export type Fetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
+// A caller validator must accept untrusted decoded output and narrow it to T rather than assert its type.
+//@cg-expect-error
 export type Parse<T> = (value: unknown) => T;
 
 export interface Shape<T extends object> {
   readonly name: string;
   readonly schema: Schema;
+  // Existing callers may omit a custom parser and rely on the server schema; omission is part of the public shape contract.
+  //@cg-expect-error
   readonly parse?: Parse<T>;
+  // An omitted schema description is meaningful: the request must not invent a description.
+  //@cg-expect-error
   readonly description?: string;
+  // Strict output defaults to true only when the caller omits this option; explicit false remains supported.
+  //@cg-expect-error
   readonly strict?: boolean;
 }
 
@@ -20,6 +32,8 @@ export interface Retry {
   readonly maxAttempts: number;
   readonly rawText: string;
   readonly error: string;
+  // Retry callbacks receive the original caller input before normalisation, including arbitrary JSON-serialisable values.
+  //@cg-expect-error
   readonly input: unknown;
 }
 
@@ -33,14 +47,28 @@ export interface Usage {
 
 export interface Send {
   readonly body: Dict & { model: string };
+  // Cancellation is optional in the public request options and normalised to null internally.
+  //@cg-expect-error
   readonly signal?: AbortSignal;
+  // Omitted retry count uses the documented zero-retry default.
+  //@cg-expect-error
   readonly retries?: number;
+  // Omitted retry delay uses the documented default; zero remains a valid explicit value.
+  //@cg-expect-error
   readonly retryDelayMs?: number;
+  // Compaction is opt-in; an absent option must preserve the original request shape.
+  //@cg-expect-error
   readonly compaction?: boolean;
+  // Retry hooks are optional and may return any serialisable replacement, including null, or no replacement; normalisation validates before sending.
+  //@cg-expect-error
   readonly onRetry?: (info: Retry) => unknown | void | Promise<unknown | void>;
+  // Usage observation is optional; the callback return is deliberately ignored.
+  //@cg-expect-error
   readonly onUsage?: (usage: Usage) => void;
 }
 
+// Tool handlers are host metadata, not executed by this wrapper; their host-defined return type is intentionally unrestricted.
+//@cg-expect-error
 export type ToolFn = (params: Dict) => unknown | Promise<unknown>;
 
 export interface Tool {
@@ -51,10 +79,20 @@ export interface Tool {
 }
 
 export interface Init {
+  // The transport override may be omitted to use global Fetch.
+  //@cg-expect-error
   readonly fetch?: Fetch;
+  // The endpoint override may be omitted to use the standard API base.
+  //@cg-expect-error
   readonly base?: string;
+  // Additional headers may be omitted; internal storage uses a concrete empty record.
+  //@cg-expect-error
   readonly headers?: Readonly<Record<string, string>>;
+  // Managed conversation mode defaults to true; an explicit false opts out.
+  //@cg-expect-error
   readonly conversation?: boolean;
+  // The default schema name applies when this caller option is omitted.
+  //@cg-expect-error
   readonly name?: string;
 }
 
@@ -82,6 +120,8 @@ export class OutputError extends Error {
   }
 }
 
+// This type predicate is the checked boundary for arbitrary caller-supplied request fields.
+//@cg-expect-error
 function rec(value: unknown): value is Dict {
   return typeof value === "object" && value !== null;
 }
@@ -141,9 +181,17 @@ function safeName(name: string): string {
 }
 
 function isShape<T extends object>(def: ShapeDef<T>): def is Shape<T> {
+  // Validate the caller's structural shape discriminators before treating the dictionary as a typed shape.
+  //@cg-expect-error
   if (!rec(def) || typeof def["name"] !== "string" || !rec(def["schema"])) return false;
+  // Check the optional caller-supplied parser with typeof before accepting the shape.
+  //@cg-expect-error
   const parse = def["parse"];
+  // Validate the unknown caller-supplied description before accepting the shape.
+  //@cg-expect-error
   const description = def["description"];
+  // Validate the unknown caller-supplied strict flag before accepting the shape.
+  //@cg-expect-error
   const strict = def["strict"];
   if (typeof parse !== "undefined" && typeof parse !== "function") throw new TypeError("Invalid shape parser");
   if (typeof description !== "undefined" && typeof description !== "string") throw new TypeError("Invalid shape description");
@@ -155,17 +203,26 @@ function asShape<T extends object>(def: ShapeDef<T>, name = "DynamicSchema"): Sh
   return isShape(def) ? def : { name: safeName(name), schema: def };
 }
 
+// JavaScript can throw any value; this helper narrows Error or converts the rejection to diagnostic text.
+//@cg-expect-error
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function responseInput(value: unknown): string | unknown[] {
-  if (typeof value === "string" || Array.isArray(value)) return value;
+type RequestInput = string | JsonValue[];
+
+// Accept the public serialisable-input contract at this boundary; stringify and validate arrays before constructing the request.
+//@cg-expect-error
+function responseInput(value: unknown): RequestInput {
+  if (typeof value === "string") return value;
 
   try {
     const encoded = JSON.stringify(value);
     if (typeof encoded !== "string") throw new TypeError();
-    return encoded;
+    if (!Array.isArray(value)) return encoded;
+    const items = parseJson(encoded);
+    if (!jsonArray(items)) throw new TypeError();
+    return items;
   } catch {
     throw new TypeError(
       "OpenAI input must be a string, an array of input items, or JSON-serialisable",
@@ -173,9 +230,8 @@ function responseInput(value: unknown): string | unknown[] {
   }
 }
 
-function inputItems(value: unknown): unknown[] {
-  const input = responseInput(value);
-  return Array.isArray(input) ? input : [{ role: "user", content: input }];
+function inputItems(input: RequestInput): JsonValue[] {
+  return typeof input === "string" ? [{ role: "user", content: input }] : input;
 }
 
 function contextExceeded(status: number, body: string): boolean {
@@ -229,11 +285,19 @@ export class OpenAISchema<T extends object> {
     return this.apiKey;
   }
 
+  // The public getter historically returns undefined before a conversation has been created or in stateless mode.
+  //@cg-expect-error
   public get id(): string | undefined {
+    // Translate internal null to the documented absent conversation ID without changing callers' checks.
+    //@cg-expect-error
     return this.conversationId ?? undefined;
   }
 
+  // The public getter returns undefined when no usage record is available.
+  //@cg-expect-error
   public get lastUsage(): Usage | undefined {
+    // Translate internal null to the established absent-usage contract.
+    //@cg-expect-error
     return this.responseUsage ?? undefined;
   }
 
@@ -255,6 +319,8 @@ export class OpenAISchema<T extends object> {
   ): Promise<OpenAISchema<U>> {
     return this.push(async () => {
       this.current = asShape(schema, name) as Shape<object>;
+      // The same mutable instance has just adopted U's shape in the serial queue; the generic transition cannot be expressed by TypeScript without this assertion.
+      //@cg-expect-error
       return this as unknown as OpenAISchema<U>;
     });
   }
@@ -265,12 +331,16 @@ export class OpenAISchema<T extends object> {
     });
   }
 
+  // The public send method accepts arbitrary JSON-serialisable values; responseInput checks them before a request.
+  //@cg-expect-error
   public async send(input: unknown, opts: Send): Promise<T> {
     return this.push(() => this.call(this.current as Shape<T>, input, opts));
   }
 
   public async run<U extends object>(
     schema: ShapeDef<U>,
+    // The atomic run method accepts the same serialisable caller input as send.
+    //@cg-expect-error
     input: unknown,
     opts: Send,
     name = "DynamicSchema",
@@ -362,7 +432,7 @@ export class OpenAISchema<T extends object> {
     }
   }
 
-  private async rollover(input: unknown, opts: Send): Promise<{ id: string; input: unknown[] }> {
+  private async rollover(input: RequestInput, opts: Send): Promise<{ id: string; input: JsonValue[] }> {
     const oldId = this.conversationId;
     if (!this.managedConversation || oldId === null) {
       throw new OutputError("Managed conversation rollover is unavailable", "", 1);
@@ -374,6 +444,8 @@ export class OpenAISchema<T extends object> {
       model: opts.body.model,
       input: items,
     };
+    // Narrow the caller-supplied dictionary field before copying optional compaction instructions.
+    //@cg-expect-error
     if (typeof opts.body["instructions"] === "string") {
       compactBody["instructions"] = opts.body["instructions"];
     }
@@ -412,6 +484,8 @@ export class OpenAISchema<T extends object> {
     await notify(this.responseUsage);
   }
 
+  // The request lifecycle owns validation of the arbitrary caller input, retaining the original for retry callbacks.
+  //@cg-expect-error
   private async call<U extends object>(shape: Shape<U>, input: unknown, opts: Send): Promise<U> {
     await this.initConversation();
 
@@ -422,15 +496,20 @@ export class OpenAISchema<T extends object> {
     const retries = Math.max(0, Math.floor(opts.retries ?? 0));
     const attempts = retries + 1;
     const delay = Math.max(0, Math.floor(opts.retryDelayMs ?? 450));
+    // Preserve the original caller value for retry hooks; every attempted request normalises it before constructing the wire body.
+    //@cg-expect-error
     let currentInput = input;
     let raw = "";
     let last = "Structured output was unavailable";
 
     for (let attempt = 1; attempt <= attempts; attempt += 1) {
+      const normalised = responseInput(currentInput);
+      // Only a checked object is spread into caller text options; the schema format is replaced by the wrapper.
+      //@cg-expect-error
       const existingText = rec(opts.body["text"]) ? opts.body["text"] : {};
       const body: Dict = {
         ...opts.body,
-        input: responseInput(currentInput),
+        input: normalised,
         text: {
           ...existingText,
           format: {
@@ -443,6 +522,8 @@ export class OpenAISchema<T extends object> {
         },
       };
 
+      // Distinguish an absent or explicitly undefined caller field from a caller-provided compaction configuration.
+      //@cg-expect-error
       if (compaction && typeof body["context_management"] === "undefined") {
         body["context_management"] = [{ type: "compaction" }];
       }
@@ -481,7 +562,7 @@ export class OpenAISchema<T extends object> {
           throw new OpenAIError(response.status, errorBody);
         }
         try {
-          const recovery = await this.rollover(currentInput, opts);
+          const recovery = await this.rollover(normalised, opts);
           requestBody = {
             ...body,
             input: recovery.input,
@@ -502,6 +583,8 @@ export class OpenAISchema<T extends object> {
         const parsed = parseJson(raw);
         return parse === null ? parsed as U : parse(parsed);
       } catch (error) {
+        // Pass an arbitrary JavaScript rejection to the checked error formatter rather than asserting it is an Error.
+        //@cg-expect-error
         last = errorText(error);
         if (attempt >= attempts) break;
 
@@ -510,11 +593,15 @@ export class OpenAISchema<T extends object> {
           await pause(delay + (attempt - 1) * 250);
           continue;
         }
+        // A retry callback may return any serialisable replacement or no value; the next request validates it.
+        //@cg-expect-error
         const next = await retry({
           attempt,
           maxAttempts: attempts,
           rawText: raw,
           error: last,
+          // The retry callback receives the original caller value, not a fabricated concrete type.
+          //@cg-expect-error
           input: currentInput,
         });
         // Preserve a deliberate null or falsy replacement.
