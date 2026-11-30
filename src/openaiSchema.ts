@@ -1,3 +1,5 @@
+import { jsonArray, jsonObject, parseJson, responseJson, type JsonValue } from "./json.js";
+
 export type Dict = Record<string, unknown>;
 export type Schema = Dict;
 export type Fetch = (input: RequestInfo | URL, init?: RequestInit) => Promise<Response>;
@@ -36,7 +38,7 @@ export interface Send {
   readonly retryDelayMs?: number;
   readonly compaction?: boolean;
   readonly onRetry?: (info: Retry) => unknown | void | Promise<unknown | void>;
-  readonly onUsage?: (usage: Usage) => unknown | void | Promise<unknown | void>;
+  readonly onUsage?: (usage: Usage) => void;
 }
 
 export type ToolFn = (params: Dict) => unknown | Promise<unknown>;
@@ -82,29 +84,6 @@ export class OutputError extends Error {
 
 function rec(value: unknown): value is Dict {
   return typeof value === "object" && value !== null;
-}
-
-type JsonValue = string | number | boolean | null | JsonValue[] | JsonObject;
-interface JsonObject { [key: string]: JsonValue }
-
-function jsonArray(value: JsonValue): value is JsonValue[] {
-  return Array.isArray(value);
-}
-
-function jsonObject(value: JsonValue): value is JsonObject {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-/** Validate the native decoder's output at the JSON boundary. */
-function decoded(value: unknown): JsonValue {
-  if (value === null || typeof value === "string" || typeof value === "boolean" || typeof value === "number") return value;
-  if (Array.isArray(value)) return value.map(decoded);
-  if (!rec(value)) throw new TypeError("Expected JSON value");
-  return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, decoded(item)]));
-}
-
-async function responseJson(response: Response): Promise<JsonValue> {
-  return decoded(await response.json());
 }
 
 function text(value: JsonValue): string | null {
@@ -161,11 +140,19 @@ function safeName(name: string): string {
   return clean || "DynamicSchema";
 }
 
+function isShape<T extends object>(def: ShapeDef<T>): def is Shape<T> {
+  if (!rec(def) || typeof def["name"] !== "string" || !rec(def["schema"])) return false;
+  const parse = def["parse"];
+  const description = def["description"];
+  const strict = def["strict"];
+  if (typeof parse !== "undefined" && typeof parse !== "function") throw new TypeError("Invalid shape parser");
+  if (typeof description !== "undefined" && typeof description !== "string") throw new TypeError("Invalid shape description");
+  if (typeof strict !== "undefined" && typeof strict !== "boolean") throw new TypeError("Invalid shape strict flag");
+  return true;
+}
+
 function asShape<T extends object>(def: ShapeDef<T>, name = "DynamicSchema"): Shape<T> {
-  if (rec(def) && typeof def["name"] === "string" && rec(def["schema"])) {
-    return def as unknown as Shape<T>;
-  }
-  return { name: safeName(name), schema: def as Schema };
+  return isShape(def) ? def : { name: safeName(name), schema: def };
 }
 
 function errorText(error: unknown): string {
@@ -177,7 +164,7 @@ function responseInput(value: unknown): string | unknown[] {
 
   try {
     const encoded = JSON.stringify(value);
-    if (encoded === undefined) throw new TypeError();
+    if (typeof encoded !== "string") throw new TypeError();
     return encoded;
   } catch {
     throw new TypeError(
@@ -226,7 +213,7 @@ export class OpenAISchema<T extends object> {
   public constructor(
     apiKey: string,
     schema: ShapeDef<T>,
-    conversationId?: string,
+    conversationId: string | null = null,
     init: Init = {},
   ) {
     this.apiKey = apiKey;
@@ -235,7 +222,7 @@ export class OpenAISchema<T extends object> {
     this.headers = init.headers ?? {};
     this.managedConversation = init.conversation ?? true;
     this.conversationId = conversationId ?? null;
-    this.current = asShape(schema, init.name) as Shape<object>;
+    this.current = asShape(schema, init.name ?? "DynamicSchema") as Shape<object>;
   }
 
   public get key(): string {
@@ -381,7 +368,8 @@ export class OpenAISchema<T extends object> {
       throw new OutputError("Managed conversation rollover is unavailable", "", 1);
     }
 
-    const items = sinceCompaction(await this.conversationItems(oldId, opts.signal ?? null));
+    const signal = opts.signal ?? null;
+    const items = sinceCompaction(await this.conversationItems(oldId, signal));
     const compactBody: Dict = {
       model: opts.body.model,
       input: items,
@@ -394,15 +382,12 @@ export class OpenAISchema<T extends object> {
       method: "POST",
       headers: this.headersFor(),
       body: JSON.stringify(compactBody),
-      ...(opts.signal === undefined ? {} : { signal: opts.signal }),
+      ...(signal === null ? {} : { signal }),
     });
     if (!response.ok) throw new OpenAIError(response.status, await response.text());
 
     const value = await responseJson(response);
-    this.responseUsage = usage(value);
-    if (this.responseUsage !== null && opts.onUsage) {
-      await opts.onUsage(this.responseUsage);
-    }
+    await this.recordUsage(value, opts.onUsage ?? null);
     const output = jsonObject(value) ? value["output"] ?? null : null;
     if (!jsonArray(output)) {
       throw new OutputError("OpenAI did not return compacted conversation state", "", 1);
@@ -421,9 +406,19 @@ export class OpenAISchema<T extends object> {
     };
   }
 
+  private async recordUsage(value: JsonValue, notify: ((usage: Usage) => void) | null): Promise<void> {
+    this.responseUsage = usage(value);
+    if (this.responseUsage === null || notify === null) return;
+    await notify(this.responseUsage);
+  }
+
   private async call<U extends object>(shape: Shape<U>, input: unknown, opts: Send): Promise<U> {
     await this.initConversation();
 
+    const signal = opts.signal ?? null;
+    const compaction = opts.compaction ?? false;
+    const description = shape.description ?? null;
+    const parse = shape.parse ?? null;
     const retries = Math.max(0, Math.floor(opts.retries ?? 0));
     const attempts = retries + 1;
     const delay = Math.max(0, Math.floor(opts.retryDelayMs ?? 450));
@@ -441,14 +436,14 @@ export class OpenAISchema<T extends object> {
           format: {
             type: "json_schema",
             name: safeName(shape.name),
-            ...(shape.description === undefined ? {} : { description: shape.description }),
+            ...(description === null ? {} : { description }),
             strict: shape.strict ?? true,
             schema: shape.schema,
           },
         },
       };
 
-      if (opts.compaction === true && body["context_management"] === undefined) {
+      if (compaction && typeof body["context_management"] === "undefined") {
         body["context_management"] = [{ type: "compaction" }];
       }
 
@@ -466,7 +461,7 @@ export class OpenAISchema<T extends object> {
           method: "POST",
           headers: this.headersFor(),
           body: JSON.stringify(requestBody),
-          ...(opts.signal === undefined ? {} : { signal: opts.signal }),
+          ...(signal === null ? {} : { signal }),
         });
 
         if (response.ok) {
@@ -478,7 +473,7 @@ export class OpenAISchema<T extends object> {
         const errorBody = await response.text();
         if (
           rolled
-          || opts.compaction !== true
+          || !compaction
           || !this.managedConversation
           || this.conversationId === null
           || !contextExceeded(response.status, errorBody)
@@ -499,17 +494,14 @@ export class OpenAISchema<T extends object> {
         }
       }
 
-      this.responseUsage = usage(value);
-      if (this.responseUsage !== null && opts.onUsage) {
-        await opts.onUsage(this.responseUsage);
-      }
+      await this.recordUsage(value, opts.onUsage ?? null);
       raw = text(value) ?? "";
 
       try {
         if (!raw) throw new Error("OpenAI returned no output text");
-        const parsed: unknown = JSON.parse(raw);
-        return shape.parse ? shape.parse(parsed) : parsed as U;
-      } catch (error: unknown) {
+        const parsed = parseJson(raw);
+        return parse === null ? parsed as U : parse(parsed);
+      } catch (error) {
         last = errorText(error);
         if (attempt >= attempts) break;
 
@@ -526,7 +518,7 @@ export class OpenAISchema<T extends object> {
           input: currentInput,
         });
         // Preserve a deliberate null or falsy replacement.
-        if (next !== undefined) currentInput = next;
+        if (typeof next !== "undefined") currentInput = next;
         await pause(delay + (attempt - 1) * 250);
       }
     }
@@ -542,8 +534,8 @@ export class OpenAISchema<T extends object> {
 export function openaiSchema<T extends object>(
   apiKey: string,
   schema: ShapeDef<T>,
-  conversationId?: string,
-  init?: Init,
+  conversationId: string | null = null,
+  init: Init = {},
 ): OpenAISchema<T> {
   return new OpenAISchema(apiKey, schema, conversationId, init);
 }
@@ -551,12 +543,12 @@ export function openaiSchema<T extends object>(
 export function shape<T extends object>(
   name: string,
   schema: Schema,
-  parse?: Parse<T>,
+  parse: Parse<T> | null = null,
 ): Shape<T> {
   return {
     name: safeName(name),
     schema,
-    ...(parse === undefined ? {} : { parse }),
+    ...(parse === null ? {} : { parse }),
   };
 }
 
@@ -572,7 +564,7 @@ export function object(
   };
 }
 
-export function string(values?: readonly string[]): Schema {
+export function string(values: readonly string[] | null = null): Schema {
   return values ? { type: "string", enum: [...values] } : { type: "string" };
 }
 
@@ -588,12 +580,12 @@ export function boolean(): Schema {
   return { type: "boolean" };
 }
 
-export function array(items: Schema, minItems = 0, maxItems?: number): Schema {
+export function array(items: Schema, minItems = 0, maxItems: number | null = null): Schema {
   return {
     type: "array",
     items,
     minItems,
-    ...(maxItems === undefined ? {} : { maxItems }),
+    ...(maxItems === null ? {} : { maxItems }),
   };
 }
 

@@ -6,15 +6,16 @@ import {
   object,
   shape,
   string,
-  type Dict,
   type Fetch,
   type Usage,
 } from "../src/openaiSchema.js";
 
+import { jsonObject, parseJson, type JsonObject, type JsonValue } from "../src/json.js";
+
 type Out = { text: string };
 type Next = { items: string[] };
 
-function response(value: unknown, status = 200): Response {
+function response(value: JsonValue, status = 200): Response {
   return new Response(typeof value === "string" ? value : JSON.stringify(value), {
     status,
     headers: { "content-type": "application/json" },
@@ -26,47 +27,49 @@ function required<T>(value: T | null): T {
   return value;
 }
 
-function requestBody(init: RequestInit | null): Dict {
-  const body = required(init).body ?? null;
-  if (typeof body !== "string") throw new Error("Expected JSON request body");
-  const result: unknown = JSON.parse(body);
-  if (typeof result !== "object" || result === null || Array.isArray(result)) throw new Error("Expected JSON request object");
-  return Object.fromEntries(Object.entries(result));
+function requireObject(value: JsonValue): JsonObject {
+  if (!jsonObject(value)) throw new Error("Expected JSON object");
+  return value;
+}
+
+async function requestBody(init: RequestInit): Promise<JsonObject> {
+  const request = new Request("https://fixture.invalid", init);
+  return requireObject(parseJson(await request.text()));
 }
 
 const out = shape<Out>("out", object({ text: string() }));
 const next = shape<Next>("next", object({ items: array(string(), 2, 2) }));
 
 test("creates and reuses a managed conversation", async () => {
-  const calls: Array<{ url: string; body: Dict }> = [];
-  const fetcher: Fetch = async (input, init) => {
+  const calls: Array<{ url: string; body: JsonObject }> = [];
+  const fetcher: Fetch = async (input, init = {}) => {
     const url = String(input);
-    const body = requestBody(init ?? null);
+    const body = await requestBody(init);
     calls.push({ url, body });
     if (url.endsWith("/conversations")) return response({ id: "conv_1" });
     return response({ output_text: JSON.stringify({ text: "hello" }) });
   };
 
-  const client = new OpenAISchema("secret", out, undefined, { fetch: fetcher });
+  const client = new OpenAISchema("secret", out, null, { fetch: fetcher });
   const value = await client.send([{ role: "user", content: "hi" }], {
     body: { model: "model-a", store: false },
   });
 
   assert.deepEqual(value, { text: "hello" });
-  assert.equal(client.id, "conv_1");
+  assert.equal(client.id ?? null, "conv_1");
   assert.equal(calls.length, 2);
-  assert.deepEqual(required(calls[1] ?? null).body.conversation, { id: "conv_1" });
-  assert.equal((required(calls[1] ?? null).body.text as Dict).format instanceof Object, true);
+  assert.deepEqual(required(calls[1] ?? null).body.conversation ?? null, { id: "conv_1" });
+  assert.equal(jsonObject(requireObject(required(calls[1] ?? null).body.text ?? null).format ?? null), true);
 });
 
 test("can remain stateless and leaves model settings to the caller", async () => {
-  const calls: Dict[] = [];
-  const fetcher: Fetch = async (_input, init) => {
-    calls.push(requestBody(init ?? null));
+  const calls: JsonObject[] = [];
+  const fetcher: Fetch = async (_input, init = {}) => {
+    calls.push(await requestBody(init));
     return response({ output: [{ content: [{ text: JSON.stringify({ text: "ok" }) }] }] });
   };
 
-  const client = new OpenAISchema("secret", out, undefined, {
+  const client = new OpenAISchema("secret", out, null, {
     fetch: fetcher,
     conversation: false,
   });
@@ -81,18 +84,18 @@ test("can remain stateless and leaves model settings to the caller", async () =>
 
   assert.equal(value.text, "ok");
   assert.equal(calls.length, 1);
-  assert.equal(required(calls[0] ?? null).model, "model-b");
+  assert.equal(required(calls[0] ?? null).model ?? null, "model-b");
   assert.equal("conversation" in required(calls[0] ?? null), false);
 });
 
 test("compaction is request-level opt-in and false preserves legacy requests", async () => {
-  const calls: Dict[] = [];
-  const fetcher: Fetch = async (_input, init) => {
-    calls.push(requestBody(init ?? null));
+  const calls: JsonObject[] = [];
+  const fetcher: Fetch = async (_input, init = {}) => {
+    calls.push(await requestBody(init));
     return response({ output_text: JSON.stringify({ text: "ok" }) });
   };
 
-  const client = new OpenAISchema("secret", out, undefined, {
+  const client = new OpenAISchema("secret", out, null, {
     fetch: fetcher,
     conversation: false,
   });
@@ -110,8 +113,8 @@ test("compaction is request-level opt-in and false preserves legacy requests", a
 
   assert.equal("context_management" in required(calls[0] ?? null), false);
   assert.equal("context_management" in required(calls[1] ?? null), false);
-  assert.deepEqual(required(calls[2] ?? null).context_management, [{ type: "compaction" }]);
-  assert.deepEqual(required(calls[3] ?? null).context_management, [{ type: "compaction", compact_threshold: 1234 }]);
+  assert.deepEqual(required(calls[2] ?? null).context_management ?? null, [{ type: "compaction" }]);
+  assert.deepEqual(required(calls[3] ?? null).context_management ?? null, [{ type: "compaction", compact_threshold: 1234 }]);
 });
 
 test("exposes usage from every Responses API result", async () => {
@@ -140,7 +143,7 @@ test("exposes usage from every Responses API result", async () => {
         });
   };
 
-  const client = new OpenAISchema("secret", out, undefined, {
+  const client = new OpenAISchema("secret", out, null, {
     fetch: fetcher,
     conversation: false,
   });
@@ -168,18 +171,16 @@ test("exposes usage from every Responses API result", async () => {
       reasoningTokens: 0,
     },
   ]);
-  assert.deepEqual(client.lastUsage, required(seen[1] ?? null));
+  assert.deepEqual(client.lastUsage ?? null, required(seen[1] ?? null));
 });
 
 test("rolls over a managed conversation after a genuine context-window failure", async () => {
-  const calls: Array<{ url: string; method: string; body: Dict | null }> = [];
+  const calls: Array<{ url: string; method: string; body: JsonObject | null }> = [];
   let responseCalls = 0;
-  const fetcher: Fetch = async (input, init) => {
+  const fetcher: Fetch = async (input, init = {}) => {
     const url = String(input);
-    const options = init ?? null;
-    const method = options === null ? "GET" : options.method ?? "GET";
-    const body = options === null ? null : options.body ?? null;
-    calls.push({ url, method, body: body === null ? null : requestBody(options) });
+    const method = init.method ?? "GET";
+    calls.push({ url, method, body: method === "POST" ? await requestBody(init) : null });
 
     if (url.includes("/conversations/conv_old/items?")) {
       return response({
@@ -231,19 +232,19 @@ test("rolls over a managed conversation after a genuine context-window failure",
   });
 
   assert.equal(value.text, "recovered");
-  assert.equal(client.id, "conv_new");
+  assert.equal(client.id ?? null, "conv_new");
   assert.deepEqual(seen, [
     { inputTokens: 400, outputTokens: 20, totalTokens: 420, cachedTokens: 0, reasoningTokens: 0 },
     { inputTokens: 90, outputTokens: 5, totalTokens: 95, cachedTokens: 0, reasoningTokens: 0 },
   ]);
 
   const compact = required(calls.find(call => call.url.endsWith("/responses/compact")) ?? null);
-  assert.equal(required(compact.body).model, "model-a");
-  assert.equal(required(compact.body).instructions, "Keep continuity.");
+  assert.equal(required(compact.body).model ?? null, "model-a");
+  assert.equal(required(compact.body).instructions ?? null, "Keep continuity.");
 
   const retried = required(calls.filter(call => call.url.endsWith("/responses"))[1] ?? null);
-  assert.deepEqual(required(retried.body).conversation, { id: "conv_new" });
-  assert.deepEqual(required(retried.body).input, [
+  assert.deepEqual(required(retried.body).conversation ?? null, { id: "conv_new" });
+  assert.deepEqual(required(retried.body).input ?? null, [
     { type: "compaction", id: "cmp_item", encrypted_content: "opaque" },
     { role: "user", content: "new turn" },
   ]);
@@ -268,18 +269,18 @@ test("does not rollover on unrelated HTTP 400 errors", async () => {
   assert.equal(caught instanceof Error, true);
   assert.equal(urls.length, 1);
   assert.equal(required(urls[0] ?? null).endsWith("/responses"), true);
-  assert.equal(client.id, "conv_old");
+  assert.equal(client.id ?? null, "conv_old");
 });
 
 test("normalises generic input for the Responses API", async () => {
-  const inputs: unknown[] = [];
-  const fetcher: Fetch = async (_input, init) => {
-    const body = requestBody(init ?? null);
-    inputs.push(body.input);
+  const inputs: JsonValue[] = [];
+  const fetcher: Fetch = async (_input, init = {}) => {
+    const body = await requestBody(init);
+    inputs.push(body.input ?? null);
     return response({ output_text: JSON.stringify({ text: "ok" }) });
   };
 
-  const client = new OpenAISchema("secret", out, undefined, {
+  const client = new OpenAISchema("secret", out, null, {
     fetch: fetcher,
     conversation: false,
   });
@@ -302,7 +303,7 @@ test("rejects input that cannot be represented by the Responses API", async () =
     return response({ output_text: JSON.stringify({ text: "unreachable" }) });
   };
 
-  const client = new OpenAISchema("secret", out, undefined, {
+  const client = new OpenAISchema("secret", out, null, {
     fetch: fetcher,
     conversation: false,
   });
@@ -328,7 +329,7 @@ test("rejects input that cannot be represented by the Responses API", async () =
 
 test("mutates T with updateSchema", async () => {
   const fetcher: Fetch = async () => response({ output_text: JSON.stringify({ items: ["a", "b"] }) });
-  const client = new OpenAISchema("secret", out, undefined, { fetch: fetcher, conversation: false });
+  const client = new OpenAISchema("secret", out, null, { fetch: fetcher, conversation: false });
   const changed = await client.updateSchema(next);
   const value = await changed.send("prompt", { body: { model: "model-c" } });
   assert.deepEqual(value, { items: ["a", "b"] });
@@ -336,12 +337,12 @@ test("mutates T with updateSchema", async () => {
 
 test("run changes schema and request atomically", async () => {
   const names: string[] = [];
-  const fetcher: Fetch = async (_input, init) => {
-    const body = requestBody(init ?? null);
-    const format = (body.text as Dict).format as Dict;
-    const name = String(format.name);
+  const fetcher: Fetch = async (_input, init = {}) => {
+    const body = await requestBody(init);
+    const format = requireObject(requireObject(body.text ?? null).format ?? null);
+    const name = String(format.name ?? null);
     names.push(name);
-    await new Promise(resolve => setTimeout(resolve, name === "first" ? 20 : 0));
+    await new Promise<void>(resolve => setTimeout(resolve, name === "first" ? 20 : 0));
     return response({
       output_text: name === "first"
         ? JSON.stringify({ text: "one" })
@@ -349,7 +350,7 @@ test("run changes schema and request atomically", async () => {
     });
   };
 
-  const client = new OpenAISchema("secret", out, undefined, { fetch: fetcher, conversation: false });
+  const client = new OpenAISchema("secret", out, null, { fetch: fetcher, conversation: false });
   const first = shape<Out>("first", object({ text: string() }));
   const second = shape<Next>("second", object({ items: array(string(), 2, 2) }));
 
@@ -365,17 +366,17 @@ test("run changes schema and request atomically", async () => {
 
 test("retries parsing and normalises generic input replacement", async () => {
   let count = 0;
-  const inputs: unknown[] = [];
-  const fetcher: Fetch = async (_input, init) => {
-    const body = requestBody(init ?? null);
-    inputs.push(body.input);
+  const inputs: JsonValue[] = [];
+  const fetcher: Fetch = async (_input, init = {}) => {
+    const body = await requestBody(init);
+    inputs.push(body.input ?? null);
     count += 1;
     return count === 1
       ? response({ output_text: "not json" })
       : response({ output_text: JSON.stringify({ text: "fixed" }) });
   };
 
-  const client = new OpenAISchema("secret", out, undefined, { fetch: fetcher, conversation: false });
+  const client = new OpenAISchema("secret", out, null, { fetch: fetcher, conversation: false });
   const value = await client.send({ attempt: "first" }, {
     body: { model: "model-e" },
     retries: 1,
@@ -391,14 +392,14 @@ test("retries parsing and normalises generic input replacement", async () => {
 });
 
 test("preserves a null retry replacement and missing usage contract", async () => {
-  const bodies: Dict[] = [];
-  const fetcher: Fetch = async (_input, init) => {
-    bodies.push(requestBody(init ?? null));
+  const bodies: JsonObject[] = [];
+  const fetcher: Fetch = async (_input, init = {}) => {
+    bodies.push(await requestBody(init));
     return response({ output_text: bodies.length === 1 ? "invalid" : JSON.stringify({ text: "ok" }) });
   };
-  const client = new OpenAISchema("secret", out, undefined, { fetch: fetcher, conversation: false });
+  const client = new OpenAISchema("secret", out, null, { fetch: fetcher, conversation: false });
   const result = await client.send("first", { body: { model: "model-a" }, retries: 1, retryDelayMs: 0, onRetry: () => null });
   assert.equal(result.text, "ok");
-  assert.equal(required(bodies[1] ?? null).input, "null");
-  assert.equal(client.lastUsage, undefined);
+  assert.equal(required(bodies[1] ?? null).input ?? null, "null");
+  assert.equal(typeof client.lastUsage, "undefined");
 });
