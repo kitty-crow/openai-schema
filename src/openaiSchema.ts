@@ -440,6 +440,17 @@ export class OpenAISchema<T extends object> {
 
     const signal = opts.signal ?? null;
     const items = sinceCompaction(await this.conversationItems(oldId, signal));
+    const value = await this.requestCompaction(items, opts, signal);
+    await this.recordUsage(value, opts.onUsage ?? null);
+    const compact = this.compactionItem(value);
+
+    return {
+      id: await this.createConversation(),
+      input: [compact, ...inputItems(input)],
+    };
+  }
+
+  private async requestCompaction(items: JsonValue[], opts: Send, signal: AbortSignal | null): Promise<JsonValue> {
     const compactBody: Dict = {
       model: opts.body.model,
       input: items,
@@ -457,9 +468,10 @@ export class OpenAISchema<T extends object> {
       ...(signal === null ? {} : { signal }),
     });
     if (!response.ok) throw new OpenAIError(response.status, await response.text());
+    return responseJson(response);
+  }
 
-    const value = await responseJson(response);
-    await this.recordUsage(value, opts.onUsage ?? null);
+  private compactionItem(value: JsonValue): JsonValue {
     const output = jsonObject(value) ? value["output"] ?? null : null;
     if (!jsonArray(output)) {
       throw new OutputError("OpenAI did not return compacted conversation state", "", 1);
@@ -471,11 +483,7 @@ export class OpenAISchema<T extends object> {
     if (compact === null) {
       throw new OutputError("OpenAI compaction returned no compaction item", "", 1);
     }
-
-    return {
-      id: await this.createConversation(),
-      input: [compact, ...inputItems(input)],
-    };
+    return compact;
   }
 
   private async recordUsage(value: JsonValue, notify: ((usage: Usage) => void) | null): Promise<void> {
